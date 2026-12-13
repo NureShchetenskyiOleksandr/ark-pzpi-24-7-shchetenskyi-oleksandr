@@ -1,0 +1,1630 @@
+МІНІСТЕРСТВО ОСВІТИ І НАУКИ УКРАЇНИ
+ХАРКІВСЬКИЙ НАЦІОНАЛЬНИЙ УНІВЕРСИТЕТ РАДІОЕЛЕКТРОНІКИ
+
+Кафедра програмної інженерії
+
+
+
+
+
+
+
+ЗВІТ
+з лабораторної роботи № 2
+з дисципліни «Аналіз та рефакторинг коду програмного забезпечення»
+на тему «Розробка бази даних та API серверної частини»
+
+
+Проєкт: «Програмна система для управління басейнами та фонтанами»
+(AquaContour)
+
+
+
+Виконав:	Перевірив:
+ст. гр. ПЗПІ-24-7	асист. каф. ПІ Щетенський Олександр	Лапшин Д. Ю.
+Владиславович
+
+
+
+
+
+
+
+
+
+Харків – 2026
+ЗМІСТ
+ЗМІСТ	2
+ВСТУП	3
+1 АРХІТЕКТУРНІ РІШЕННЯ	4
+1.1 Будова серверної частини	4
+1.2 Взаємодія з клієнтами	4
+1.3 Прецеденти використання	5
+2 ПРОЄКТУВАННЯ БАЗИ ДАНИХ	6
+2.1 Концептуальна модель даних	6
+2.2 Нормалізація схеми	6
+2.3 Структура бази даних	7
+3 ПРОГРАМНА РЕАЛІЗАЦІЯ	8
+3.1 Доступ до бази даних	8
+3.2 Прикладний програмний інтерфейс	8
+3.3 Захист даних та інтернаціоналізація	10
+4 ПЕРЕВІРКА РОБОТИ СЕРВЕРНОЇ ЧАСТИНИ	11
+ВИСНОВКИ	12
+ПЕРЕЛІК ДЖЕРЕЛ ПОСИЛАННЯ	13
+ДОДАТОК А	14
+ДОДАТОК Б	15
+ДОДАТОК В	16
+ДОДАТОК Г	18
+ДОДАТОК Д	24
+ДОДАТОК Е	34
+ДОДАТОК Ж	38
+
+ВСТУП
+Мета роботи – ознайомитися з процесом розроблення серверної частини програмної системи: спроєктувати базу даних і прикладний програмний інтерфейс (далі – API), реалізувати їх та перевірити взаємодію з клієнтами.
+Об’єкт розроблення – серверна частина програмної системи для управління басейнами та фонтанами «AquaContour», вимоги до якої визначено в документі Vision & Scope. Результатом роботи є REST API на платформі .NET 10 [1] з базою даних PostgreSQL [2], автоматизовані інтеграційні тести та технічна документація.
+Обсяг роботи охоплює облік об’єктів, контурів і контролерів, розклади, команди керування з базовими взаємними блокуваннями, приймання телеметрії, сервісні завдання й акти, користувачів і журнал дій. Математичне оброблення показів, сповіщення, чернетки звітів мовної моделі, резервне копіювання та керування сертифікатами заплановано на етап розроблення бізнес-логіки.
+1 АРХІТЕКТУРНІ РІШЕННЯ
+1.1 Будова серверної частини
+Серверну частину побудовано за багатошаровою архітектурою у вигляді одного вебзастосунку ASP.NET Core [1]. Для прототипу з одним розробником такий підхід простіший у розгортанні, ніж набір мікросервісів, а чіткий поділ на шари дає змогу виділити окремі служби пізніше. Призначення шарів наведено в таблиці 1.1.
+Таблиця 1.1 – Шари серверної частини
+Шар
+Призначення
+Controllers
+Приймання HTTP-запитів, перевірка ролей, формування відповідей
+Services
+Правила предметної області та операції з даними
+Data
+Контекст Entity Framework Core, обмеження та міграції
+Domain
+Класи сутностей і переліки
+Contracts
+Моделі запитів і відповідей з правилами перевірки
+Infrastructure
+Оброблення помилок, токени доступу, ключі пристроїв
+
+
+Відповідно до таблиці 1.1, контролери не містять правил предметної області, а сутності бази даних не передаються клієнтам безпосередньо: назовні віддаються лише моделі з шару Contracts. Залежності між класами надає вбудований контейнер упровадження залежностей.
+Застосунок і СУБД запускаються в контейнерах Docker [3] однією командою. Під час запуску застосовуються міграції, тому структура бази даних відтворюється однаково на будь-якому комп’ютері. Паролі СУБД і секрет підпису токенів задаються змінними середовища та не зберігаються в репозиторії.
+1.2 Взаємодія з клієнтами
+Для взаємодії обрано архітектурний стиль REST з обміном даними у форматі JSON. Порівняно з GraphQL і gRPC він простіший для мікроконтролера ESP32, підтримується всіма клієнтами без генерації коду та добре документується специфікацією OpenAPI [4]. Прийнято такі рішення:
+– вебклієнт і мобільний застосунок автентифікуються токеном JWT [5] зі строком дії 8 годин; під час кожного запиту перевіряється, чи користувач досі активний і чи не змінилася його роль;
+– IoT-контролер використовує окремий випадковий ключ у заголовку X-Device-Key; у базі зберігається лише його геш SHA-256;
+– контролер сам ініціює з’єднання: надсилає телеметрію та запитує чергу команд, тому не потребує відкритих портів на об’єкті;
+– повторне надсилання пакета телеметрії або акта робіт не створює дублікатів завдяки ідентифікаторам, що їх формує клієнт;
+– помилки повертаються у форматі Problem Details [6], а некоректні вхідні дані відхиляються з кодом 400.
+1.3 Прецеденти використання
+Дійовими особами є адміністратор, оператор, технік, власник та IoT-контролер. Основні прецеденти використання серверної частини та зв’язки між ними показано на рисунку А.1 (додаток А).
+За рисунком А.1, адміністратор успадковує всі можливості оператора та додатково керує користувачами й контролерами. Технік надсилає команди та подає акти, власник лише переглядає дані. Створення команди завжди включає перевірку блокувань.
+2 ПРОЄКТУВАННЯ БАЗИ ДАНИХ
+2.1 Концептуальна модель даних
+Концептуальну модель даних подано ER-діаграмою на рисунку Б.1 (додаток Б). Центральним елементом є гідравлічний контур: до нього прив’язані контролер, розклад і команди. Призначення сутностей наведено в таблиці 2.1.
+Таблиця 2.1 – Сутності предметної області
+Сутність (таблиця)
+Призначення
+Організація (Organizations)
+Власник даних; межа доступу користувачів
+Користувач (Users)
+Обліковий запис і роль
+Водний об’єкт (WaterObjects)
+Басейн або фонтан
+Контур (Circuits)
+Гідравлічний контур, режим і граничні значення
+Контролер (Controllers)
+Прив’язаний IoT-пристрій
+Розклад (Schedules)
+Запуск контуру в певний день і час
+Команда (Commands)
+Запит на зміну режиму та його результат
+Покази (TelemetryReadings)
+Дані датчиків у часі
+Завдання (ServiceTasks)
+Запланована сервісна робота
+Акт робіт (ServiceReports)
+Результат виконання завдання
+Пункт чек-листа (ChecklistEntries)
+Позначка про виконану дію
+Вимірювання (Measurements)
+Ручне вимірювання в акті
+Запис журналу (AuditLog)
+Хто, що та коли змінив
+
+
+Із таблиці 2.1 видно, що дані поділено на облік обладнання, оперативне керування та сервісне обслуговування. Зв’язки «один до одного» мають пари «контур – контролер» і «завдання – акт», інші зв’язки є зв’язками «один до багатьох».
+2.2 Нормалізація схеми
+Перша нормальна форма (1NF): усі атрибути атомарні, повторюваних груп немає, кожна таблиця має первинний ключ Id. Пункти чек-листа та вимірювання винесено з акта в окремі таблиці, а кожен день запуску в розкладі є окремим рядком, а не списком в одному полі.
+Друга нормальна форма (2NF): схема відповідає 1NF, а всі первинні ключі є простими (сурогатними), тому часткових залежностей неключових атрибутів від частини ключа не виникає. Природні складені ключі, наприклад «контролер – ідентифікатор повідомлення», оголошено унікальними індексами.
+Третя нормальна форма (3NF): неключові атрибути не залежать один від одного транзитивно. Наприклад, у показах зберігається лише ControllerId, а контур і об’єкт визначаються через зв’язки; у команді не дублюється організація; в акті не дублюється об’єкт, відомий із завдання. Поточний режим контуру (Circuits.Mode) зберігається окремо, оскільки описує фактичний стан обладнання, а не похідну від запиту команду.
+2.3 Структура бази даних
+Структуру бази даних із типами полів, ключами та обмеженнями показано на рисунках В.1 і В.2 (додаток В). Позначення PK – первинний ключ, FK – зовнішній ключ, UQ – унікальне поле, UQ* – складник складеного унікального індексу. Правила цілісності наведено в таблиці 2.2.
+Таблиця 2.2 – Правила цілісності даних
+Правило
+Реалізація
+Унікальність e-mail, QR-коду, серійного номера
+Унікальні індекси
+Відсутність дублікатів телеметрії
+Унікальний індекс (ControllerId, MessageId)
+Допустимі межі налаштувань контуру та тривалості
+Обмеження CHECK
+Вилучення об’єкта разом із підлеглими даними
+Каскадне вилучення
+Збереження історії команд і актів
+Заборона вилучення користувача (RESTRICT)
+Завдання без виконавця
+SET NULL для AssigneeId
+
+
+Обмеження з таблиці 2.2 перевіряє сама СУБД, тому вони діють навіть у разі помилки в застосунку або одночасних запитів.
+3 ПРОГРАМНА РЕАЛІЗАЦІЯ
+3.1 Доступ до бази даних
+Для доступу до даних використано ORM Entity Framework Core 10 [7] із провайдером Npgsql. Контекст і відображення сутностей наведено в лістингах Г.1 та Г.2, а операції з даними – в лістингах Г.3 – Г.5 (додаток Г). Реалізацію CRUD-операцій (створення, читання, зміна, вилучення) для основних сутностей узагальнено в таблиці 3.1.
+Таблиця 3.1 – CRUD-операції основних сутностей
+Сутність
+C
+R
+U
+D
+Клас
+Користувач
++
++
++
++
+AccountService
+Водний об’єкт
++
++
++
++
+WaterObjectService
+Контур
++
++
++
++
+CircuitService
+Розклад
++
++
++
++
+ScheduleService
+Сервісне завдання
++
++
++
++
+MaintenanceService
+
+
+Дані таблиці 3.1 доповнюють операції, для яких повний набір не потрібен: команди, покази та записи журналу лише створюються й читаються, оскільки є історією. Вибірки обмежуються організацією користувача, агрегати обчислює СУБД, а набір пов’язаних колекцій акта завантажується окремими запитами.
+3.2 Прикладний програмний інтерфейс
+API має 38 ендпоінтів із префіксом /api/v1. Їх перелік наведено в таблиці 3.2.
+Таблиця 3.2 – Ендпоінти API
+Метод і шлях
+Призначення
+Доступ
+POST /auth/register
+Реєстрація організації та адміністратора
+без токена
+POST /auth/login
+Вхід і отримання токена
+без токена
+POST /users
+Створення користувача
+А
+GET /users
+Список користувачів
+А
+GET /users/{id}
+Отримання користувача
+А
+PUT /users/{id}
+Зміна користувача
+А
+POST /objects
+Створення водного об'єкта
+А, О
+GET /objects
+Список об'єктів
+усі
+GET /objects/{id}
+Отримання об'єкта
+усі
+PUT /objects/{id}
+Зміна об'єкта
+А, О
+POST /objects/{id}/circuits
+Створення контуру
+А, О
+GET /objects/{id}/circuits
+Список контурів об'єкта
+усі
+GET /circuits/{id}
+Отримання контуру
+усі
+PUT /circuits/{id}
+Зміна контуру
+А, О
+PUT /circuits/{id}/controller
+Прив'язування контролера
+А
+POST /circuits/{id}/schedules
+Створення запису розкладу
+А, О
+GET /circuits/{id}/schedules
+Список розкладу
+усі
+PUT /circuits/{id}/schedules/{scheduleId}
+Зміна запису розкладу
+А, О
+POST /device/telemetry
+Передавання пакета телеметрії
+пристрій
+GET /circuits/{id}/telemetry
+Архів телеметрії
+усі
+POST /circuits/{id}/commands
+Створення команди керування
+А, О, Т
+GET /device/commands
+Отримання команд із черги
+пристрій
+POST /device/commands/{id}/result
+Результат виконання команди
+пристрій
+GET /circuits/{id}/commands
+Історія команд контуру
+усі
+POST /service-tasks
+Створення сервісного завдання
+А, О
+GET /service-tasks
+Список завдань
+усі
+GET /service-tasks/{id}
+Отримання завдання
+усі
+PUT /service-tasks/{id}
+Зміна завдання
+А, О
+POST /service-tasks/{id}/report
+Подання акта виконаних робіт
+А, О, Т
+GET /service-tasks/{id}/report
+Отримання акта
+усі
+GET /objects/{id}/statistics
+Статистика об'єкта
+усі
+GET /audit-log
+Журнал дій
+А
+DELETE /circuits/{id}/schedules/{scheduleId}
+Вилучення запису розкладу
+А, О
+DELETE /service-tasks/{id}
+Вилучення завдання
+А, О
+DELETE /circuits/{id}/controller
+Відв'язування контролера
+А
+DELETE /circuits/{id}
+Вилучення контуру
+А
+DELETE /objects/{id}
+Вилучення об'єкта
+А
+DELETE /users/{id}
+Вилучення
+А
+
+
+У таблиці 3.2 шляхи наведено без префікса /api/v1; літерами А, О, Т позначено ролі адміністратора, оператора й техніка. Опис кожного ендпоінту, параметри, формати запитів і відповідей та приклади використання наведено в додатку Д. Код, що відповідає за взаємодію з клієнтами, подано в лістингах Е.1 – Е.4 (додаток Е).
+Команда керування проходить стани Queued, Accepted, Completed або Failed. Вона одразу отримує стан Rejected із причиною, якщо контур не має контролера, увімкнено аварійну зупинку, інша команда ще виконується або останній виміряний рівень води нижчий за мінімальний. Команда, яку контролер не забрав за 2 хвилини, стає простроченою (Expired).
+3.3 Захист даних та інтернаціоналізація
+Паролі зберігаються у вигляді гешів із сіллю за алгоритмом PBKDF2. Кожен запит обмежений даними власної організації: звернення до чужого запису повертає код 404. Зміни фіксуються в журналі дій. На виконання вимоги GDPR [8] щодо вилучення персональних даних обліковий запис знеособлюється, а зв’язки в історії залишаються цілісними.
+Моменти часу зберігаються в UTC, кожен об’єкт має часовий пояс і ознаку системи мір, а користувач – мову інтерфейсу (українську або англійську). Тексти зберігаються в кодуванні UTF-8. Переклад повідомлень сервера та перетворення одиниць на клієнтах належать до наступних етапів. Локально API доступний лише за адресою 127.0.0.1; під час розгортання перед ним необхідно встановити зворотний проксі з HTTPS.
+4 ПЕРЕВІРКА РОБОТИ СЕРВЕРНОЇ ЧАСТИНИ
+Для перевірки створено інтеграційні тести xUnit [9], які запускають API в пам’яті поверх окремої тестової бази PostgreSQL, тобто перевіряють увесь шлях від HTTP-запиту до таблиць. Результати наведено в таблиці 4.1.
+Таблиця 4.1 – Результати інтеграційних тестів
+Перевірка
+Очікуваний результат
+Стан
+Запит без токена
+Код 401
+Пройдено
+CRUD водного об’єкта
+Зміна та вилучення, далі код 404
+Пройдено
+Доступ до чужої організації
+Код 404
+Пройдено
+Технік керує користувачами
+Код 403
+Пройдено
+Вилучений користувач
+Токен більше не діє, код 401
+Пройдено
+Некоректні дані
+Код 400
+Пройдено
+Повний цикл команди
+Queued, Accepted, Completed; режим контуру змінено
+Пройдено
+Команда за низького рівня води
+Rejected із причиною
+Пройдено
+Повторна телеметрія
+Дублікат не зберігається
+Пройдено
+Повторний офлайн-акт
+Коди 201 і 200, один акт
+Пройдено
+
+
+Як показано в таблиці 4.1, усі 10 тестів пройдено успішно. Додатково сценарій demo.py послідовно виконує основні запити до запущеного сервера та показує вміст таблиць напряму в PostgreSQL. Цей сценарій використано для відеозапису (додаток Ж).
+ВИСНОВКИ
+Під час лабораторної роботи спроєктовано та реалізовано серверну частину системи «AquaContour». Побудовано діаграму прецедентів, ER-діаграму та діаграму структури бази даних із 13 таблиць, приведеної до третьої нормальної форми.
+Реалізовано REST API з 38 ендпоінтами, доступ до даних через Entity Framework Core, рольовий доступ, окрему автентифікацію IoT-контролера та захист від дублювання даних. Десять інтеграційних тестів підтвердили коректність взаємодії API з базою даних. Наступним етапом є розроблення бізнес-логіки: математичного оброблення показів, сповіщень, адміністрування та чернеток звітів.
+ПЕРЕЛІК ДЖЕРЕЛ ПОСИЛАННЯ
+1. ASP.NET Core documentation. Microsoft Learn. URL: https://learn.microsoft.com/en-us/aspnet/core/ (дата звернення: 13.12.2026).
+2. PostgreSQL Documentation. URL: https://www.postgresql.org/docs/15/ (дата звернення: 13.12.2026).
+3. Docker Documentation. URL: https://docs.docker.com/ (дата звернення: 13.12.2026).
+4. OpenAPI Specification. URL: https://spec.openapis.org/oas/latest.html (дата звернення: 13.12.2026).
+5. Jones M., Bradley J., Sakimura N. JSON Web Token (JWT) : RFC 7519. URL: https://www.rfc-editor.org/rfc/rfc7519 (дата звернення: 13.12.2026).
+6. Nottingham M., Wilde E., Dalal S. Problem Details for HTTP APIs : RFC 9457. URL: https://www.rfc-editor.org/rfc/rfc9457 (дата звернення: 13.12.2026).
+7. Entity Framework Core documentation. Microsoft Learn. URL: https://learn.microsoft.com/en-us/ef/core/ (дата звернення: 13.12.2026).
+8. Regulation (EU) 2016/679 (General Data Protection Regulation). URL: https://eur-lex.europa.eu/eli/reg/2016/679/oj (дата звернення: 13.12.2026).
+9. xUnit.net. URL: https://xunit.net/ (дата звернення: 13.12.2026).
+ДОДАТОК А
+Діаграма прецедентів
+
+Рисунок А.1 – Прецеденти використання серверної частини
+ДОДАТОК Б
+ER-діаграма
+
+Рисунок Б.1 – ER-діаграма даних
+ДОДАТОК В
+Діаграма структури бази даних
+
+Рисунок В.1 – Таблиці обліку обладнання та керування
+
+Рисунок В.2 – Таблиці обслуговування та журналу дій
+ДОДАТОК Г
+Код взаємодії з базою даних
+Лістинг Г.1 – Контекст бази даних
+  1 using AquaContour.Api.Domain;
+  2 using Microsoft.EntityFrameworkCore;
+  3
+  4 namespace AquaContour.Api.Data;
+  5
+  6 /// <summary>Контекст ORM: набори сутностей та їх відображення на таблиці.</summary>
+  7 public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(options)
+  8 {
+  9     public DbSet<Organization> Organizations => Set<Organization>();
+ 10     public DbSet<User> Users => Set<User>();
+ 11     public DbSet<AuditLogEntry> AuditLog => Set<AuditLogEntry>();
+ 12     public DbSet<WaterObject> WaterObjects => Set<WaterObject>();
+ 13     public DbSet<Circuit> Circuits => Set<Circuit>();
+ 14     public DbSet<Controller> Controllers => Set<Controller>();
+ 15     public DbSet<Schedule> Schedules => Set<Schedule>();
+ 16     public DbSet<Command> Commands => Set<Command>();
+ 17     public DbSet<TelemetryReading> TelemetryReadings => Set<TelemetryReading>();
+ 18     public DbSet<ServiceTask> ServiceTasks => Set<ServiceTask>();
+ 19     public DbSet<ServiceReport> ServiceReports => Set<ServiceReport>();
+ 20     public DbSet<ChecklistEntry> ChecklistEntries => Set<ChecklistEntry>();
+ 21     public DbSet<Measurement> Measurements => Set<Measurement>();
+ 22
+ 23     /// <summary>Переліки зберігаються рядками, щоб БД лишалася читабельною.</summary>
+ 24     protected override void ConfigureConventions(ModelConfigurationBuilder builder)
+ 25     {
+ 26         builder.Properties<Enum>().HaveConversion<string>().HaveMaxLength(20);
+ 27         builder.Properties<string>().HaveMaxLength(200);
+ 28     }
+ 29
+ 30     protected override void OnModelCreating(ModelBuilder builder) =>
+ 31         builder.ApplyConfigurationsFromAssembly(typeof(AppDbContext).Assembly);
+ 32 }
+
+Лістинг Г.2 – Відображення та обмеження таблиць обладнання
+  1 using AquaContour.Api.Domain;
+  2 using Microsoft.EntityFrameworkCore;
+  3 using Microsoft.EntityFrameworkCore.Metadata.Builders;
+  4
+  5 namespace AquaContour.Api.Data;
+  6
+  7 public class WaterObjectConfiguration : IEntityTypeConfiguration<WaterObject>
+  8 {
+  9     public void Configure(EntityTypeBuilder<WaterObject> builder)
+ 10     {
+ 11         builder.HasIndex(item => item.QrCode).IsUnique();
+ 12         builder.HasOne(item => item.Organization).WithMany()
+ 13             .HasForeignKey(item => item.OrganizationId)
+ 14             .OnDelete(DeleteBehavior.Cascade);
+ 15     }
+ 16 }
+ 17
+ 18 public class CircuitConfiguration : IEntityTypeConfiguration<Circuit>
+ 19 {
+ 20     public void Configure(EntityTypeBuilder<Circuit> builder)
+ 21     {
+ 22         // Граничні значення перевіряє і сама БД, а не лише API.
+ 23         builder.ToTable(table => table.HasCheckConstraint(
+ 24             "CK_Circuits_Limits",
+ 25             "\"MinWaterLevelCm\" >= 0 AND \"MinFlowLpm\" >= 0 " +
+ 26             "AND \"MaxRunMinutes\" BETWEEN 1 AND 1440"));
+ 27         builder.HasIndex(circuit => new { circuit.WaterObjectId, circuit.Name })
+ 28             .IsUnique();
+ 29     }
+ 30 }
+ 31
+ 32 public class ControllerConfiguration : IEntityTypeConfiguration<Controller>
+ 33 {
+ 34     public void Configure(EntityTypeBuilder<Controller> builder)
+ 35     {
+ 36         builder.HasIndex(controller => controller.SerialNumber).IsUnique();
+ 37         builder.HasIndex(controller => controller.ApiKeyHash).IsUnique();
+ 38         // Зв'язок «один до одного»: у контуру не більше одного контролера.
+ 39         builder.HasOne(controller => controller.Circuit)
+ 40             .WithOne(circuit => circuit.Controller)
+ 41             .HasForeignKey<Controller>(controller => controller.CircuitId);
+ 42     }
+ 43 }
+ 44
+ 45 public class ScheduleConfiguration : IEntityTypeConfiguration<Schedule>
+ 46 {
+ 47     public void Configure(EntityTypeBuilder<Schedule> builder)
+ 48     {
+ 49         builder.ToTable(table => table.HasCheckConstraint(
+ 50             "CK_Schedules_Duration", "\"DurationMinutes\" BETWEEN 1 AND 1440"));
+ 51         builder.HasIndex(item => new { item.CircuitId, item.DayOfWeek, item.StartTime })
+ 52             .IsUnique();
+ 53     }
+ 54 }
+ 55
+ 56 public class CommandConfiguration : IEntityTypeConfiguration<Command>
+ 57 {
+ 58     public void Configure(EntityTypeBuilder<Command> builder)
+ 59     {
+ 60         builder.HasIndex(command => new { command.CircuitId, command.Status });
+ 61         // Користувача з історією команд не можна вилучити фізично.
+ 62         builder.HasOne(command => command.RequestedByUser).WithMany()
+ 63             .HasForeignKey(command => command.RequestedByUserId)
+ 64             .OnDelete(DeleteBehavior.Restrict);
+ 65     }
+ 66 }
+ 67
+ 68 public class TelemetryConfiguration : IEntityTypeConfiguration<TelemetryReading>
+ 69 {
+ 70     public void Configure(EntityTypeBuilder<TelemetryReading> builder)
+ 71     {
+ 72         builder.HasIndex(item => new { item.ControllerId, item.MessageId }).IsUnique();
+ 73         builder.HasIndex(item => new { item.ControllerId, item.RecordedAt });
+ 74     }
+ 75 }
+
+Лістинг Г.3 – CRUD-операції водних об’єктів
+  1 using AquaContour.Api.Contracts;
+  2 using AquaContour.Api.Data;
+  3 using AquaContour.Api.Domain;
+  4 using AquaContour.Api.Infrastructure;
+  5 using Microsoft.EntityFrameworkCore;
+  6
+  7 namespace AquaContour.Api.Services;
+  8
+  9 /// <summary>CRUD водних об'єктів і статистика за ними.</summary>
+ 10 public class WaterObjectService(AppDbContext db, CurrentUser currentUser, AuditTrail audit)
+ 11 {
+ 12     public async Task<List<WaterObjectResponse>> ListAsync() =>
+ 13         (await Owned().AsNoTracking().OrderBy(item => item.Name).ToListAsync())
+ 14         .ConvertAll(ToResponse);
+ 15
+ 16     public async Task<WaterObjectResponse> GetAsync(Guid id) =>
+ 17         ToResponse(await FindAsync(id));
+ 18
+ 19     public async Task<WaterObjectResponse> CreateAsync(WaterObjectRequest request)
+ 20     {
+ 21         var id = Guid.NewGuid();
+ 22         var item = new WaterObject
+ 23         {
+ 24             Id = id,
+ 25             OrganizationId = currentUser.OrganizationId,
+ 26             Name = request.Name,
+ 27             TimeZone = request.TimeZone,
+ 28             QrCode = $"AQC-{id:N}"
+ 29         };
+ 30         Apply(item, request);
+ 31
+ 32         db.WaterObjects.Add(item);
+ 33         audit.Add("Create", nameof(WaterObject), id);
+ 34         await db.SaveChangesAsync();
+ 35         return ToResponse(item);
+ 36     }
+ 37
+ 38     public async Task<WaterObjectResponse> UpdateAsync(Guid id, WaterObjectRequest request)
+ 39     {
+ 40         var item = await FindAsync(id);
+ 41         Apply(item, request);
+ 42         audit.Add("Update", nameof(WaterObject), id);
+ 43         await db.SaveChangesAsync();
+ 44         return ToResponse(item);
+ 45     }
+ 46
+ 47     public async Task DeleteAsync(Guid id)
+ 48     {
+ 49         db.WaterObjects.Remove(await FindAsync(id));
+ 50         audit.Add("Delete", nameof(WaterObject), id);
+ 51         await db.SaveChangesAsync();
+ 52     }
+ 53
+ 54     /// <summary>Агрегати обчислює СУБД, без завантаження архіву в пам'ять.</summary>
+ 55     public async Task<StatisticsResponse> GetStatisticsAsync(Guid id)
+ 56     {
+ 57         await FindAsync(id);
+ 58         var readings = db.TelemetryReadings.Where(
+ 59             item => item.Controller!.Circuit!.WaterObjectId == id);
+ 60
+ 61         return new StatisticsResponse(
+ 62             await readings.CountAsync(),
+ 63             await readings.AverageAsync(item => (double?)item.TemperatureC),
+ 64             await readings.AverageAsync(item => (double?)item.FlowLpm),
+ 65             await readings.MinAsync(item => (double?)item.WaterLevelCm),
+ 66             await db.Commands.CountAsync(item => item.Circuit!.WaterObjectId == id
+ 67                 && item.Status == CommandStatus.Completed),
+ 68             await db.ServiceTasks.CountAsync(item => item.WaterObjectId == id
+ 69                 && item.Status == ServiceTaskStatus.Closed));
+ 70     }
+ 71
+ 72     /// <summary>Знаходить об'єкт лише серед об'єктів власної організації.</summary>
+ 73     public async Task<WaterObject> FindAsync(Guid id) =>
+ 74         await Owned().SingleOrDefaultAsync(item => item.Id == id)
+ 75         ?? throw ApiException.NotFound(nameof(WaterObject));
+ 76
+ 77     private IQueryable<WaterObject> Owned() =>
+ 78         db.WaterObjects.Where(item => item.OrganizationId == currentUser.OrganizationId);
+ 79
+ 80     private static void Apply(WaterObject item, WaterObjectRequest request)
+ 81     {
+ 82         if (!TimeZoneInfo.TryFindSystemTimeZoneById(request.TimeZone, out _))
+ 83         {
+ 84             throw ApiException.BadRequest("Unknown time zone.");
+ 85         }
+ 86
+ 87         item.Name = request.Name;
+ 88         item.Type = request.Type;
+ 89         item.Address = request.Address ?? string.Empty;
+ 90         item.TimeZone = request.TimeZone;
+ 91         item.UnitSystem = request.UnitSystem;
+ 92     }
+ 93
+ 94     private static WaterObjectResponse ToResponse(WaterObject item) => new(
+ 95         item.Id, item.Name, item.Type, item.Address, item.TimeZone,
+ 96         item.UnitSystem, item.QrCode);
+ 97 }
+
+Лістинг Г.4 – Команди керування та блокування
+  1 using AquaContour.Api.Contracts;
+  2 using AquaContour.Api.Data;
+  3 using AquaContour.Api.Domain;
+  4 using AquaContour.Api.Infrastructure;
+  5 using Microsoft.EntityFrameworkCore;
+  6
+  7 namespace AquaContour.Api.Services;
+  8
+  9 /// <summary>Черга команд керування та взаємні блокування режимів.</summary>
+ 10 public class CommandService(
+ 11     AppDbContext db,
+ 12     CurrentUser currentUser,
+ 13     CircuitService circuits,
+ 14     AuditTrail audit)
+ 15 {
+ 16     /// <summary>Час, протягом якого контролер має забрати команду.</summary>
+ 17     private static readonly TimeSpan TimeToLive = TimeSpan.FromMinutes(2);
+ 18
+ 19     /// <summary>
+ 20     /// Створює команду. Відхилена блокуваннями команда також зберігається,
+ 21     /// щоб у журналі лишалася причина відмови.
+ 22     /// </summary>
+ 23     public async Task<CommandResponse> CreateAsync(Guid circuitId, CommandRequest request)
+ 24     {
+ 25         var circuit = await circuits.FindAsync(circuitId);
+ 26         await ExpireOverdueAsync(circuitId);
+ 27         var rejection = await FindRejectionReasonAsync(circuit, request.Mode);
+ 28         var now = DateTimeOffset.UtcNow;
+ 29
+ 30         var command = new Command
+ 31         {
+ 32             Id = Guid.NewGuid(),
+ 33             CircuitId = circuitId,
+ 34             RequestedByUserId = currentUser.Id,
+ 35             Mode = request.Mode,
+ 36             Status = rejection is null ? CommandStatus.Queued : CommandStatus.Rejected,
+ 37             CreatedAt = now,
+ 38             ExpiresAt = now + TimeToLive,
+ 39             CompletedAt = rejection is null ? null : now,
+ 40             FailureReason = rejection
+ 41         };
+ 42         db.Commands.Add(command);
+ 43         audit.Add("Create", nameof(Command), command.Id);
+ 44         await db.SaveChangesAsync();
+ 45         return ToResponse(command);
+ 46     }
+ 47
+ 48     public async Task<List<CommandResponse>> ListAsync(Guid circuitId)
+ 49     {
+ 50         await circuits.FindAsync(circuitId);
+ 51         await ExpireOverdueAsync(circuitId);
+ 52         var items = await db.Commands.AsNoTracking()
+ 53             .Where(command => command.CircuitId == circuitId)
+ 54             .OrderByDescending(command => command.CreatedAt)
+ 55             .Take(100)
+ 56             .ToListAsync();
+ 57         return items.ConvertAll(ToResponse);
+ 58     }
+ 59
+ 60     /// <summary>Позначає прострочені команди, щоб вони не виконалися пізніше.</summary>
+ 61     public async Task ExpireOverdueAsync(Guid circuitId)
+ 62     {
+ 63         var now = DateTimeOffset.UtcNow;
+ 64         await db.Commands
+ 65             .Where(command => command.CircuitId == circuitId
+ 66                 && command.Status == CommandStatus.Queued
+ 67                 && command.ExpiresAt <= now)
+ 68             .ExecuteUpdateAsync(update => update
+ 69                 .SetProperty(command => command.Status, CommandStatus.Expired)
+ 70                 .SetProperty(command => command.CompletedAt, now));
+ 71     }
+ 72
+ 73     private async Task<string?> FindRejectionReasonAsync(Circuit circuit, CircuitMode mode)
+ 74     {
+ 75         if (circuit.Controller is null)
+ 76         {
+ 77             return "Circuit has no controller.";
+ 78         }
+ 79
+ 80         // Вимкнення та аварійна зупинка дозволені завжди.
+ 81         if (mode is CircuitMode.Off or CircuitMode.EmergencyStop)
+ 82         {
+ 83             return null;
+ 84         }
+ 85
+ 86         if (circuit.Mode == CircuitMode.EmergencyStop)
+ 87         {
+ 88             return "Emergency stop is active; switch the circuit off first.";
+ 89         }
+ 90
+ 91         var hasActive = await db.Commands.AnyAsync(command =>
+ 92             command.CircuitId == circuit.Id
+ 93             && (command.Status == CommandStatus.Queued
+ 94                 || command.Status == CommandStatus.Accepted));
+ 95         if (hasActive)
+ 96         {
+ 97             return "Another command is still being executed.";
+ 98         }
+ 99
+100         var level = await db.TelemetryReadings
+101             .Where(item => item.ControllerId == circuit.Controller.Id)
+102             .OrderByDescending(item => item.RecordedAt)
+103             .Select(item => (double?)item.WaterLevelCm)
+104             .FirstOrDefaultAsync();
+105         return level < circuit.MinWaterLevelCm ? "Water level is too low." : null;
+106     }
+107
+108     public static CommandResponse ToResponse(Command command) => new(
+109         command.Id, command.CircuitId, command.Mode, command.Status, command.CreatedAt,
+110         command.ExpiresAt, command.CompletedAt, command.FailureReason);
+111 }
+
+Лістинг Г.5 – Операції IoT-контролера
+  1 using AquaContour.Api.Contracts;
+  2 using AquaContour.Api.Data;
+  3 using AquaContour.Api.Domain;
+  4 using AquaContour.Api.Infrastructure;
+  5 using Microsoft.EntityFrameworkCore;
+  6
+  7 namespace AquaContour.Api.Services;
+  8
+  9 /// <summary>Взаємодія з IoT-контролером, який сам ініціює всі запити.</summary>
+ 10 public class DeviceService(AppDbContext db, CommandService commands)
+ 11 {
+ 12     /// <summary>Автентифікує пристрій за ключем і фіксує час його звернення.</summary>
+ 13     public async Task<Controller> AuthenticateAsync(string? key)
+ 14     {
+ 15         var hash = DeviceKey.Hash(key ?? string.Empty);
+ 16         var controller = await db.Controllers
+ 17             .Include(item => item.Circuit)
+ 18             .SingleOrDefaultAsync(item => item.ApiKeyHash == hash)
+ 19             ?? throw ApiException.Unauthorized("Unknown device key.");
+ 20
+ 21         controller.LastSeenAt = DateTimeOffset.UtcNow;
+ 22         await db.SaveChangesAsync();
+ 23         return controller;
+ 24     }
+ 25
+ 26     /// <summary>Видає команди з черги та переводить їх у стан «прийнята».</summary>
+ 27     public async Task<List<CommandResponse>> TakeCommandsAsync(Controller controller)
+ 28     {
+ 29         await commands.ExpireOverdueAsync(controller.CircuitId);
+ 30         var queued = await db.Commands
+ 31             .Where(command => command.CircuitId == controller.CircuitId
+ 32                 && command.Status == CommandStatus.Queued)
+ 33             .OrderBy(command => command.CreatedAt)
+ 34             .ToListAsync();
+ 35
+ 36         queued.ForEach(command => command.Status = CommandStatus.Accepted);
+ 37         await db.SaveChangesAsync();
+ 38         return queued.ConvertAll(CommandService.ToResponse);
+ 39     }
+ 40
+ 41     public async Task<CommandResponse> CompleteCommandAsync(
+ 42         Controller controller, Guid commandId, CommandResultRequest result)
+ 43     {
+ 44         var command = await db.Commands.SingleOrDefaultAsync(item =>
+ 45             item.Id == commandId && item.CircuitId == controller.CircuitId)
+ 46             ?? throw ApiException.NotFound(nameof(Command));
+ 47         if (command.Status != CommandStatus.Accepted)
+ 48         {
+ 49             throw ApiException.Conflict("Command is not awaiting a result.");
+ 50         }
+ 51
+ 52         command.Status = result.Succeeded ? CommandStatus.Completed : CommandStatus.Failed;
+ 53         command.CompletedAt = DateTimeOffset.UtcNow;
+ 54         command.FailureReason = result.Succeeded ? null : result.Reason;
+ 55         if (result.Succeeded)
+ 56         {
+ 57             controller.Circuit!.Mode = command.Mode;
+ 58         }
+ 59
+ 60         await db.SaveChangesAsync();
+ 61         return CommandService.ToResponse(command);
+ 62     }
+ 63
+ 64     /// <summary>
+ 65     /// Зберігає пакет показів. Повторно надіслані повідомлення відкидаються,
+ 66     /// тому контролер може безпечно повторювати передавання буфера.
+ 67     /// </summary>
+ 68     public async Task<TelemetryBatchResponse> SaveTelemetryAsync(
+ 69         Controller controller, TelemetryBatchRequest request)
+ 70     {
+ 71         var batch = request.Readings.DistinctBy(item => item.MessageId).ToList();
+ 72         var ids = batch.Select(item => item.MessageId).ToList();
+ 73         var known = await db.TelemetryReadings
+ 74             .Where(item => item.ControllerId == controller.Id && ids.Contains(item.MessageId))
+ 75             .Select(item => item.MessageId)
+ 76             .ToHashSetAsync();
+ 77
+ 78         var fresh = batch.Where(item => !known.Contains(item.MessageId))
+ 79             .Select(item => new TelemetryReading
+ 80             {
+ 81                 ControllerId = controller.Id,
+ 82                 MessageId = item.MessageId,
+ 83                 RecordedAt = item.RecordedAt.ToUniversalTime(),
+ 84                 WaterLevelCm = item.WaterLevelCm,
+ 85                 TemperatureC = item.TemperatureC,
+ 86                 FlowLpm = item.FlowLpm,
+ 87                 PumpCurrentA = item.PumpCurrentA
+ 88             })
+ 89             .ToList();
+ 90         db.TelemetryReadings.AddRange(fresh);
+ 91         await db.SaveChangesAsync();
+ 92         return new TelemetryBatchResponse(fresh.Count, request.Readings.Count - fresh.Count);
+ 93     }
+ 94 }
+
+ДОДАТОК Д
+Специфікація API
+Базова адреса під час локального запуску – http://127.0.0.1:8088. Тіла запитів і відповідей мають формат JSON. Захищені ендпоінти потребують заголовка «Authorization: Bearer <токен>», ендпоінти пристрою – «X-Device-Key: <ключ>». Помилки мають вигляд {"title": "опис", "status": код}: 400 – некоректні дані, 401 – не пройдено автентифікацію, 403 – недостатньо прав, 404 – запис не знайдено, 409 – конфлікт. Приклади отримано з запущеного сервера; довгі значення скорочено, зі списків показано перший елемент.
+Д.1 Реєстрація організації та адміністратора
+POST /api/v1/auth/register
+Доступ: Усі (без токена). Коди відповіді: 201, 400, 409.
+Запит:
+{
+ "organizationName": "AquaService",
+ "email": "admin-f482dd@example.com",
+ "password": "Passw0rd!123",
+ "fullName": "Адмін"
+}
+Відповідь 201:
+{"accessToken": "eyJhbGciOiJIUzI1NiIs...", "expiresInSeconds": 28800}
+Д.2 Вхід і отримання токена
+POST /api/v1/auth/login
+Доступ: Усі (без токена). Коди відповіді: 200, 400, 401.
+Запит:
+{"email": "admin-f482dd@example.com", "password": "Passw0rd!123"}
+Відповідь 200:
+{"accessToken": "eyJhbGciOiJIUzI1NiIs...", "expiresInSeconds": 28800}
+Д.3 Створення користувача
+POST /api/v1/users
+Доступ: Administrator. Коди відповіді: 201, 400, 409.
+Запит:
+{
+ "email": "tech-f482dd@example.com",
+ "password": "Passw0rd!123",
+ "fullName": "Технік",
+ "role": "Technician",
+ "language": "uk"
+}
+Відповідь 201:
+{
+ "id": "d61954ec-3f2c-4051-ae57-fb8969fea6d4",
+ "email": "tech-f482dd@example.com",
+ "fullName": "Технік",
+ "role": "Technician",
+ "language": "uk",
+ "isActive": true
+}
+Д.4 Список користувачів
+GET /api/v1/users
+Доступ: Administrator. Коди відповіді: 200.
+Відповідь 200:
+[
+ {
+  "id": "c631b1bb-2197-42fe-8142-f362ec0b5945",
+  "email": "admin-f482dd@example.com",
+  "fullName": "Адмін",
+  "role": "Administrator",
+  "language": "uk",
+  "isActive": true
+ }
+]
+Д.5 Отримання користувача
+GET /api/v1/users/{id}
+Доступ: Administrator. Коди відповіді: 200, 404.
+Відповідь 200:
+{
+ "id": "d61954ec-3f2c-4051-ae57-fb8969fea6d4",
+ "email": "tech-f482dd@example.com",
+ "fullName": "Технік",
+ "role": "Technician",
+ "language": "uk",
+ "isActive": true
+}
+Д.6 Зміна користувача
+PUT /api/v1/users/{id}
+Доступ: Administrator. Коди відповіді: 200, 400, 404, 409.
+Запит:
+{"fullName": "Старший технік", "role": "Technician", "language": "en"}
+Відповідь 200:
+{
+ "id": "d61954ec-3f2c-4051-ae57-fb8969fea6d4",
+ "email": "tech-f482dd@example.com",
+ "fullName": "Старший технік",
+ "role": "Technician",
+ "language": "en",
+ "isActive": true
+}
+Д.7 Створення водного об'єкта
+POST /api/v1/objects
+Доступ: Administrator, Operator. Коди відповіді: 201, 400.
+Запит:
+{
+ "name": "Басейн готелю",
+ "type": "Pool",
+ "address": "Харків",
+ "timeZone": "Europe/Kyiv",
+ "unitSystem": "Metric"
+}
+Відповідь 201:
+{
+ "id": "2817b691-4d67-4024-915f-715b4092510f",
+ "name": "Басейн готелю",
+ "type": "Pool",
+ "address": "Харків",
+ "timeZone": "Europe/Kyiv",
+ "unitSystem": "Metric",
+ "qrCode": "AQC-2817b6914d674024915f715b4092510f"
+}
+Д.8 Список об'єктів
+GET /api/v1/objects
+Доступ: Будь-яка роль. Коди відповіді: 200.
+Відповідь 200:
+[
+ {
+  "id": "2817b691-4d67-4024-915f-715b4092510f",
+  "name": "Басейн готелю",
+  "type": "Pool",
+  "address": "Харків",
+  "timeZone": "Europe/Kyiv",
+  "unitSystem": "Metric",
+  "qrCode": "AQC-2817b6914d674024915f715b4092510f"
+ }
+]
+Д.9 Отримання об'єкта
+GET /api/v1/objects/{id}
+Доступ: Будь-яка роль. Коди відповіді: 200, 404.
+Відповідь 200:
+{
+ "id": "2817b691-4d67-4024-915f-715b4092510f",
+ "name": "Басейн готелю",
+ "type": "Pool",
+ "address": "Харків",
+ "timeZone": "Europe/Kyiv",
+ "unitSystem": "Metric",
+ "qrCode": "AQC-2817b6914d674024915f715b4092510f"
+}
+Д.10 Зміна об'єкта
+PUT /api/v1/objects/{id}
+Доступ: Administrator, Operator. Коди відповіді: 200, 400, 404.
+Запит:
+{
+ "name": "Великий басейн",
+ "type": "Pool",
+ "address": "Харків",
+ "timeZone": "Europe/Kyiv",
+ "unitSystem": "Metric"
+}
+Відповідь 200:
+{
+ "id": "2817b691-4d67-4024-915f-715b4092510f",
+ "name": "Великий басейн",
+ "type": "Pool",
+ "address": "Харків",
+ "timeZone": "Europe/Kyiv",
+ "unitSystem": "Metric",
+ "qrCode": "AQC-2817b6914d674024915f715b4092510f"
+}
+Д.11 Створення контуру
+POST /api/v1/objects/{id}/circuits
+Доступ: Administrator, Operator. Коди відповіді: 201, 400, 404, 409.
+Запит:
+{
+ "name": "Головний",
+ "minWaterLevelCm": 20,
+ "minFlowLpm": 10,
+ "maxRunMinutes": 120
+}
+Відповідь 201:
+{
+ "id": "dfcbe9a0-924b-4b11-ae1f-8d1e7c91ffce",
+ "waterObjectId": "2817b691-4d67-4024-915f-715b4092510f",
+ "name": "Головний",
+ "mode": "Off",
+ "minWaterLevelCm": 20,
+ "minFlowLpm": 10,
+ "maxRunMinutes": 120,
+ "controllerSerialNumber": null
+}
+Д.12 Список контурів об'єкта
+GET /api/v1/objects/{id}/circuits
+Доступ: Будь-яка роль. Коди відповіді: 200, 404.
+Відповідь 200:
+[
+ {
+  "id": "dfcbe9a0-924b-4b11-ae1f-8d1e7c91ffce",
+  "waterObjectId": "2817b691-4d67-4024-915f-715b4092510f",
+  "name": "Головний",
+  "mode": "Off",
+  "minWaterLevelCm": 20,
+  "minFlowLpm": 10,
+  "maxRunMinutes": 120,
+  "controllerSerialNumber": null
+ }
+]
+Д.13 Отримання контуру
+GET /api/v1/circuits/{id}
+Доступ: Будь-яка роль. Коди відповіді: 200, 404.
+Відповідь 200:
+{
+ "id": "dfcbe9a0-924b-4b11-ae1f-8d1e7c91ffce",
+ "waterObjectId": "2817b691-4d67-4024-915f-715b4092510f",
+ "name": "Головний",
+ "mode": "Off",
+ "minWaterLevelCm": 20,
+ "minFlowLpm": 10,
+ "maxRunMinutes": 120,
+ "controllerSerialNumber": null
+}
+Д.14 Зміна контуру
+PUT /api/v1/circuits/{id}
+Доступ: Administrator, Operator. Коди відповіді: 200, 400, 404, 409.
+Запит:
+{
+ "name": "Головний",
+ "minWaterLevelCm": 20,
+ "minFlowLpm": 10,
+ "maxRunMinutes": 180
+}
+Відповідь 200:
+{
+ "id": "dfcbe9a0-924b-4b11-ae1f-8d1e7c91ffce",
+ "waterObjectId": "2817b691-4d67-4024-915f-715b4092510f",
+ "name": "Головний",
+ "mode": "Off",
+ "minWaterLevelCm": 20,
+ "minFlowLpm": 10,
+ "maxRunMinutes": 180,
+ "controllerSerialNumber": null
+}
+Д.15 Прив'язування контролера
+PUT /api/v1/circuits/{id}/controller
+Доступ: Administrator. Коди відповіді: 201, 400, 404, 409.
+Запит:
+{"serialNumber": "ESP32-f482dd"}
+Відповідь 201:
+{
+ "id": "4a9c741d-7816-45c5-affb-456be8fc2608",
+ "serialNumber": "ESP32-f482dd",
+ "deviceKey": "1D182595864F72544C3F..."
+}
+Д.16 Створення запису розкладу
+POST /api/v1/circuits/{id}/schedules
+Доступ: Administrator, Operator. Коди відповіді: 201, 400, 404, 409.
+Запит:
+{
+ "dayOfWeek": "Monday",
+ "startTime": "08:00:00",
+ "durationMinutes": 60,
+ "mode": "Circulation",
+ "isEnabled": true
+}
+Відповідь 201:
+{
+ "id": "440cb6a2-5eab-47f5-8522-29d52933da7d",
+ "dayOfWeek": "Monday",
+ "startTime": "08:00:00",
+ "durationMinutes": 60,
+ "mode": "Circulation",
+ "isEnabled": true
+}
+Д.17 Список розкладу
+GET /api/v1/circuits/{id}/schedules
+Доступ: Будь-яка роль. Коди відповіді: 200, 404.
+Відповідь 200:
+[
+ {
+  "id": "440cb6a2-5eab-47f5-8522-29d52933da7d",
+  "dayOfWeek": "Monday",
+  "startTime": "08:00:00",
+  "durationMinutes": 60,
+  "mode": "Circulation",
+  "isEnabled": true
+ }
+]
+Д.18 Зміна запису розкладу
+PUT /api/v1/circuits/{id}/schedules/{scheduleId}
+Доступ: Administrator, Operator. Коди відповіді: 200, 400, 404, 409.
+Запит:
+{
+ "dayOfWeek": "Monday",
+ "startTime": "08:00:00",
+ "durationMinutes": 90,
+ "mode": "Circulation",
+ "isEnabled": true
+}
+Відповідь 200:
+{
+ "id": "440cb6a2-5eab-47f5-8522-29d52933da7d",
+ "dayOfWeek": "Monday",
+ "startTime": "08:00:00",
+ "durationMinutes": 90,
+ "mode": "Circulation",
+ "isEnabled": true
+}
+Д.19 Передавання пакета телеметрії
+POST /api/v1/device/telemetry
+Доступ: IoT-контролер (X-Device-Key). Коди відповіді: 200, 400, 401.
+Запит:
+{
+ "readings": [
+  {
+   "messageId": "a07bbe03-8f0b-495e-902f-450986aae4ce",
+   "recordedAt": "2026-12-13T19:38:34.209888+00:00",
+   "waterLevelCm": 65,
+   "temperatureC": 24.5,
+   "flowLpm": 0,
+   "pumpCurrentA": 0
+  }
+ ]
+}
+Відповідь 200:
+{"accepted": 1, "duplicates": 0}
+Д.20 Архів телеметрії (параметри from, to - дата й час, необов'язкові)
+GET /api/v1/circuits/{id}/telemetry
+Доступ: Будь-яка роль. Коди відповіді: 200, 404.
+Відповідь 200:
+[
+ {
+  "recordedAt": "2026-12-13T19:38:34.209888+00:00",
+  "waterLevelCm": 65,
+  "temperatureC": 24.5,
+  "flowLpm": 0,
+  "pumpCurrentA": 0
+ }
+]
+Д.21 Створення команди керування
+POST /api/v1/circuits/{id}/commands
+Доступ: Administrator, Operator, Technician. Коди відповіді: 201, 400, 404.
+Запит:
+{"mode": "Circulation"}
+Відповідь 201:
+{
+ "id": "77d46c2a-3966-40f0-a45d-ddd7a291edc6",
+ "circuitId": "dfcbe9a0-924b-4b11-ae1f-8d1e7c91ffce",
+ "mode": "Circulation",
+ "status": "Queued",
+ "createdAt": "2026-12-13T19:38:34.8739542+00:00",
+ "expiresAt": "2026-12-13T19:40:34.8739542+00:00",
+ "completedAt": null,
+ "failureReason": null
+}
+Д.22 Отримання команд із черги
+GET /api/v1/device/commands
+Доступ: IoT-контролер (X-Device-Key). Коди відповіді: 200, 401.
+Відповідь 200:
+[
+ {
+  "id": "77d46c2a-3966-40f0-a45d-ddd7a291edc6",
+  "circuitId": "dfcbe9a0-924b-4b11-ae1f-8d1e7c91ffce",
+  "mode": "Circulation",
+  "status": "Accepted",
+  "createdAt": "2026-12-13T19:38:34.873954+00:00",
+  "expiresAt": "2026-12-13T19:40:34.873954+00:00",
+  "completedAt": null,
+  "failureReason": null
+ }
+]
+Д.23 Результат виконання команди
+POST /api/v1/device/commands/{id}/result
+Доступ: IoT-контролер (X-Device-Key). Коди відповіді: 200, 401, 404, 409.
+Запит:
+{"succeeded": true, "reason": null}
+Відповідь 200:
+{
+ "id": "77d46c2a-3966-40f0-a45d-ddd7a291edc6",
+ "circuitId": "dfcbe9a0-924b-4b11-ae1f-8d1e7c91ffce",
+ "mode": "Circulation",
+ "status": "Completed",
+ "createdAt": "2026-12-13T19:38:34.873954+00:00",
+ "expiresAt": "2026-12-13T19:40:34.873954+00:00",
+ "completedAt": "2026-12-13T19:38:34.9417146+00:00",
+ "failureReason": null
+}
+Д.24 Історія команд контуру
+GET /api/v1/circuits/{id}/commands
+Доступ: Будь-яка роль. Коди відповіді: 200, 404.
+Відповідь 200:
+[
+ {
+  "id": "77d46c2a-3966-40f0-a45d-ddd7a291edc6",
+  "circuitId": "dfcbe9a0-924b-4b11-ae1f-8d1e7c91ffce",
+  "mode": "Circulation",
+  "status": "Completed",
+  "createdAt": "2026-12-13T19:38:34.873954+00:00",
+  "expiresAt": "2026-12-13T19:40:34.873954+00:00",
+  "completedAt": "2026-12-13T19:38:34.941714+00:00",
+  "failureReason": null
+ }
+]
+Д.25 Створення сервісного завдання
+POST /api/v1/service-tasks
+Доступ: Administrator, Operator. Коди відповіді: 201, 400, 404.
+Запит:
+{
+ "waterObjectId": "2817b691-4d67-4024-915f-715b4092510f",
+ "title": "Очистити фільтр",
+ "dueDate": "2026-12-20",
+ "assigneeId": "d61954ec-3f2c-4051-ae57-fb8969fea6d4",
+ "status": "Planned"
+}
+Відповідь 201:
+{
+ "id": "f74bc243-bdd4-4494-8ea9-6dec9c480eaa",
+ "waterObjectId": "2817b691-4d67-4024-915f-715b4092510f",
+ "title": "Очистити фільтр",
+ "status": "Planned",
+ "dueDate": "2026-12-20",
+ "assigneeId": "d61954ec-3f2c-4051-ae57-fb8969fea6d4"
+}
+Д.26 Список завдань (необов'язковий параметр status)
+GET /api/v1/service-tasks?status=Planned
+Доступ: Будь-яка роль. Коди відповіді: 200, 400.
+Відповідь 200:
+[
+ {
+  "id": "f74bc243-bdd4-4494-8ea9-6dec9c480eaa",
+  "waterObjectId": "2817b691-4d67-4024-915f-715b4092510f",
+  "title": "Очистити фільтр",
+  "status": "Planned",
+  "dueDate": "2026-12-20",
+  "assigneeId": "d61954ec-3f2c-4051-ae57-fb8969fea6d4"
+ }
+]
+Д.27 Отримання завдання
+GET /api/v1/service-tasks/{id}
+Доступ: Будь-яка роль. Коди відповіді: 200, 404.
+Відповідь 200:
+{
+ "id": "f74bc243-bdd4-4494-8ea9-6dec9c480eaa",
+ "waterObjectId": "2817b691-4d67-4024-915f-715b4092510f",
+ "title": "Очистити фільтр",
+ "status": "Planned",
+ "dueDate": "2026-12-20",
+ "assigneeId": "d61954ec-3f2c-4051-ae57-fb8969fea6d4"
+}
+Д.28 Зміна завдання
+PUT /api/v1/service-tasks/{id}
+Доступ: Administrator, Operator. Коди відповіді: 200, 400, 404.
+Запит:
+{
+ "waterObjectId": "2817b691-4d67-4024-915f-715b4092510f",
+ "title": "Очистити фільтр",
+ "dueDate": "2026-12-20",
+ "assigneeId": "d61954ec-3f2c-4051-ae57-fb8969fea6d4",
+ "status": "InProgress"
+}
+Відповідь 200:
+{
+ "id": "f74bc243-bdd4-4494-8ea9-6dec9c480eaa",
+ "waterObjectId": "2817b691-4d67-4024-915f-715b4092510f",
+ "title": "Очистити фільтр",
+ "status": "InProgress",
+ "dueDate": "2026-12-20",
+ "assigneeId": "d61954ec-3f2c-4051-ae57-fb8969fea6d4"
+}
+Д.29 Подання акта виконаних робіт
+POST /api/v1/service-tasks/{id}/report
+Доступ: Administrator, Operator, Technician. Коди відповіді: 201, 200, 400, 404, 409.
+Запит:
+{
+ "clientRequestId": "aa4703ff-0d65-472c-a4cb-ead34651af21",
+ "notes": "Виконано",
+ "performedAt": "2026-12-13T19:38:34.209888+00:00",
+ "checklist": [
+  {
+   "item": "Фільтр очищено",
+   "isDone": true
+  }
+ ],
+ "measurements": [
+  {
+   "parameter": "pH",
+   "value": 7.3,
+   "unit": "pH"
+  }
+ ]
+}
+Відповідь 201:
+{
+ "id": "9e18e069-6c07-45ed-9e84-9672260effc9",
+ "serviceTaskId": "f74bc243-bdd4-4494-8ea9-6dec9c480eaa",
+ "authorId": "c631b1bb-2197-42fe-8142-f362ec0b5945",
+ "notes": "Виконано",
+ "performedAt": "2026-12-13T19:38:34.209888+00:00",
+ "checklist": [
+  {
+   "item": "Фільтр очищено",
+   "isDone": true
+  }
+ ],
+ "measurements": [
+  {
+   "parameter": "pH",
+   "value": 7.3,
+   "unit": "pH"
+  }
+ ]
+}
+Д.30 Отримання акта
+GET /api/v1/service-tasks/{id}/report
+Доступ: Будь-яка роль. Коди відповіді: 200, 404.
+Відповідь 200:
+{
+ "id": "9e18e069-6c07-45ed-9e84-9672260effc9",
+ "serviceTaskId": "f74bc243-bdd4-4494-8ea9-6dec9c480eaa",
+ "authorId": "c631b1bb-2197-42fe-8142-f362ec0b5945",
+ "notes": "Виконано",
+ "performedAt": "2026-12-13T19:38:34.209888+00:00",
+ "checklist": [
+  {
+   "item": "Фільтр очищено",
+   "isDone": true
+  }
+ ],
+ "measurements": [
+  {
+   "parameter": "pH",
+   "value": 7.3,
+   "unit": "pH"
+  }
+ ]
+}
+Д.31 Статистика об'єкта
+GET /api/v1/objects/{id}/statistics
+Доступ: Будь-яка роль. Коди відповіді: 200, 404.
+Відповідь 200:
+{
+ "readingCount": 1,
+ "averageTemperatureC": 24.5,
+ "averageFlowLpm": 0,
+ "minimumWaterLevelCm": 65,
+ "completedCommands": 1,
+ "closedTasks": 0
+}
+Д.32 Журнал дій
+GET /api/v1/audit-log
+Доступ: Administrator. Коди відповіді: 200.
+Відповідь 200:
+[
+ {
+  "id": 35,
+  "userId": "c631b1bb-2197-42fe-8142-f362ec0b5945",
+  "action": "Create",
+  "entityName": "ServiceReport",
+  "entityId": "9e18e069-6c07-45ed-9e84-9672260effc9",
+  "createdAt": "2026-12-13T19:38:35.173178+00:00"
+ }
+]
+Д.33 Вилучення запису розкладу
+DELETE /api/v1/circuits/{id}/schedules/{scheduleId}
+Доступ: Administrator, Operator. Коди відповіді: 204, 404.
+Відповідь 204: без тіла.
+Д.34 Вилучення завдання
+DELETE /api/v1/service-tasks/{id}
+Доступ: Administrator, Operator. Коди відповіді: 204, 404.
+Відповідь 204: без тіла.
+Д.35 Відв'язування контролера
+DELETE /api/v1/circuits/{id}/controller
+Доступ: Administrator. Коди відповіді: 204, 404.
+Відповідь 204: без тіла.
+Д.36 Вилучення контуру
+DELETE /api/v1/circuits/{id}
+Доступ: Administrator. Коди відповіді: 204, 404.
+Відповідь 204: без тіла.
+Д.37 Вилучення об'єкта
+DELETE /api/v1/objects/{id}
+Доступ: Administrator. Коди відповіді: 204, 404.
+Відповідь 204: без тіла.
+Д.38 Вилучення (знеособлення) користувача
+DELETE /api/v1/users/{id}
+Доступ: Administrator. Коди відповіді: 204, 404, 409.
+Відповідь 204: без тіла.
+ДОДАТОК Е
+Код взаємодії з клієнтами
+Лістинг Е.1 – Конфігурація застосунку
+  1 using System.Text.Json.Serialization;
+  2 using AquaContour.Api.Data;
+  3 using AquaContour.Api.Domain;
+  4 using AquaContour.Api.Infrastructure;
+  5 using AquaContour.Api.Services;
+  6 using Microsoft.AspNetCore.Authentication.JwtBearer;
+  7 using Microsoft.AspNetCore.Identity;
+  8 using Microsoft.EntityFrameworkCore;
+  9 using Microsoft.IdentityModel.Tokens;
+ 10 using Microsoft.OpenApi;
+ 11
+ 12 var builder = WebApplication.CreateBuilder(args);
+ 13
+ 14 builder.Services.AddDbContext<AppDbContext>(options =>
+ 15     options.UseNpgsql(builder.Configuration.GetConnectionString("Default")));
+ 16
+ 17 builder.Services.AddHttpContextAccessor();
+ 18 builder.Services.AddScoped<CurrentUser>();
+ 19 builder.Services.AddSingleton<TokenService>();
+ 20 builder.Services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
+ 21 builder.Services.AddScoped<AuditTrail>();
+ 22 builder.Services.AddScoped<AccountService>();
+ 23 builder.Services.AddScoped<WaterObjectService>();
+ 24 builder.Services.AddScoped<CircuitService>();
+ 25 builder.Services.AddScoped<ScheduleService>();
+ 26 builder.Services.AddScoped<CommandService>();
+ 27 builder.Services.AddScoped<DeviceService>();
+ 28 builder.Services.AddScoped<MaintenanceService>();
+ 29
+ 30 builder.Services.AddControllers().AddJsonOptions(options =>
+ 31     options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+ 32 builder.Services.AddProblemDetails();
+ 33 builder.Services.AddExceptionHandler<ApiExceptionHandler>();
+ 34
+ 35 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+ 36     .AddJwtBearer(options =>
+ 37     {
+ 38         options.MapInboundClaims = false;
+ 39         options.Events = new JwtBearerEvents
+ 40         {
+ 41             OnTokenValidated = TokenUserValidator.ValidateAsync
+ 42         };
+ 43         options.TokenValidationParameters = new TokenValidationParameters
+ 44         {
+ 45             ValidateIssuer = false,
+ 46             ValidateAudience = false,
+ 47             IssuerSigningKey = TokenService.CreateKey(builder.Configuration),
+ 48             RoleClaimType = "role"
+ 49         };
+ 50     });
+ 51 builder.Services.AddAuthorization();
+ 52
+ 53 builder.Services.AddEndpointsApiExplorer();
+ 54 builder.Services.AddSwaggerGen(options =>
+ 55 {
+ 56     options.SwaggerDoc("v1", new OpenApiInfo { Title = "AquaContour API", Version = "v1" });
+ 57     options.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
+ 58     {
+ 59         Type = SecuritySchemeType.Http,
+ 60         Scheme = "bearer",
+ 61         BearerFormat = "JWT"
+ 62     });
+ 63     options.AddSecurityRequirement(document => new OpenApiSecurityRequirement
+ 64     {
+ 65         [new OpenApiSecuritySchemeReference("Bearer", document)] = []
+ 66     });
+ 67 });
+ 68
+ 69 var app = builder.Build();
+ 70
+ 71 // Схема БД оновлюється міграціями під час запуску.
+ 72 using (var scope = app.Services.CreateScope())
+ 73 {
+ 74     await scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.MigrateAsync();
+ 75 }
+ 76
+ 77 app.UseExceptionHandler();
+ 78 app.UseSwagger();
+ 79 app.UseSwaggerUI();
+ 80 app.UseAuthentication();
+ 81 app.UseAuthorization();
+ 82 app.MapControllers();
+ 83 app.Run();
+ 84
+ 85 /// <summary>Потрібен інтеграційним тестам для запуску застосунку.</summary>
+ 86 public partial class Program;
+
+Лістинг Е.2 – Ендпоінти водних об’єктів
+  1 using AquaContour.Api.Contracts;
+  2 using AquaContour.Api.Infrastructure;
+  3 using AquaContour.Api.Services;
+  4 using Microsoft.AspNetCore.Authorization;
+  5 using Microsoft.AspNetCore.Mvc;
+  6
+  7 namespace AquaContour.Api.Controllers;
+  8
+  9 /// <summary>Басейни та фонтани.</summary>
+ 10 [ApiController, Route("api/v1/objects"), Authorize]
+ 11 public class WaterObjectsController(
+ 12     WaterObjectService objects, CircuitService circuits) : ControllerBase
+ 13 {
+ 14     [HttpGet]
+ 15     public Task<List<WaterObjectResponse>> List() => objects.ListAsync();
+ 16
+ 17     [HttpGet("{id:guid}")]
+ 18     public Task<WaterObjectResponse> Get(Guid id) => objects.GetAsync(id);
+ 19
+ 20     [HttpPost, Authorize(Roles = Roles.Managers)]
+ 21     public async Task<ActionResult<WaterObjectResponse>> Create(WaterObjectRequest request)
+ 22     {
+ 23         var item = await objects.CreateAsync(request);
+ 24         return CreatedAtAction(nameof(Get), new { id = item.Id }, item);
+ 25     }
+ 26
+ 27     [HttpPut("{id:guid}"), Authorize(Roles = Roles.Managers)]
+ 28     public Task<WaterObjectResponse> Update(Guid id, WaterObjectRequest request) =>
+ 29         objects.UpdateAsync(id, request);
+ 30
+ 31     [HttpDelete("{id:guid}"), Authorize(Roles = Roles.Admin)]
+ 32     public async Task<IActionResult> Delete(Guid id)
+ 33     {
+ 34         await objects.DeleteAsync(id);
+ 35         return NoContent();
+ 36     }
+ 37
+ 38     [HttpGet("{id:guid}/statistics")]
+ 39     public Task<StatisticsResponse> Statistics(Guid id) => objects.GetStatisticsAsync(id);
+ 40
+ 41     [HttpGet("{id:guid}/circuits")]
+ 42     public Task<List<CircuitResponse>> ListCircuits(Guid id) => circuits.ListAsync(id);
+ 43
+ 44     [HttpPost("{id:guid}/circuits"), Authorize(Roles = Roles.Managers)]
+ 45     public async Task<ActionResult<CircuitResponse>> CreateCircuit(
+ 46         Guid id, CircuitRequest request) =>
+ 47         StatusCode(201, await circuits.CreateAsync(id, request));
+ 48 }
+
+Лістинг Е.3 – Ендпоінти IoT-контролера
+  1 using AquaContour.Api.Contracts;
+  2 using AquaContour.Api.Infrastructure;
+  3 using AquaContour.Api.Services;
+  4 using Microsoft.AspNetCore.Authorization;
+  5 using Microsoft.AspNetCore.Mvc;
+  6
+  7 namespace AquaContour.Api.Controllers;
+  8
+  9 /// <summary>API IoT-клієнта; замість токена - ключ пристрою в заголовку.</summary>
+ 10 [ApiController, Route("api/v1/device"), AllowAnonymous]
+ 11 public class DeviceController(DeviceService devices) : ControllerBase
+ 12 {
+ 13     [HttpGet("commands")]
+ 14     public async Task<List<CommandResponse>> TakeCommands(
+ 15         [FromHeader(Name = DeviceKey.Header)] string? key)
+ 16     {
+ 17         var controller = await devices.AuthenticateAsync(key);
+ 18         return await devices.TakeCommandsAsync(controller);
+ 19     }
+ 20
+ 21     [HttpPost("commands/{id:guid}/result")]
+ 22     public async Task<CommandResponse> Complete(
+ 23         [FromHeader(Name = DeviceKey.Header)] string? key,
+ 24         Guid id,
+ 25         CommandResultRequest request)
+ 26     {
+ 27         var controller = await devices.AuthenticateAsync(key);
+ 28         return await devices.CompleteCommandAsync(controller, id, request);
+ 29     }
+ 30
+ 31     [HttpPost("telemetry")]
+ 32     public async Task<TelemetryBatchResponse> Telemetry(
+ 33         [FromHeader(Name = DeviceKey.Header)] string? key, TelemetryBatchRequest request)
+ 34     {
+ 35         var controller = await devices.AuthenticateAsync(key);
+ 36         return await devices.SaveTelemetryAsync(controller, request);
+ 37     }
+ 38 }
+
+Лістинг Е.4 – Оброблення помилок
+  1 using Microsoft.AspNetCore.Diagnostics;
+  2 using Microsoft.AspNetCore.Mvc;
+  3 using Microsoft.EntityFrameworkCore;
+  4 using Npgsql;
+  5
+  6 namespace AquaContour.Api.Infrastructure;
+  7
+  8 /// <summary>Очікувана помилка предметної області з HTTP-кодом відповіді.</summary>
+  9 public class ApiException(int statusCode, string message) : Exception(message)
+ 10 {
+ 11     public int StatusCode { get; } = statusCode;
+ 12
+ 13     public static ApiException NotFound(string entity) => new(404, $"{entity} not found.");
+ 14     public static ApiException Conflict(string message) => new(409, message);
+ 15     public static ApiException BadRequest(string message) => new(400, message);
+ 16     public static ApiException Unauthorized(string message) => new(401, message);
+ 17 }
+ 18
+ 19 /// <summary>Перетворює винятки на відповіді формату Problem Details.</summary>
+ 20 public class ApiExceptionHandler(
+ 21     IProblemDetailsService problems,
+ 22     ILogger<ApiExceptionHandler> logger) : IExceptionHandler
+ 23 {
+ 24     public async ValueTask<bool> TryHandleAsync(
+ 25         HttpContext context, Exception exception, CancellationToken cancellation)
+ 26     {
+ 27         var (status, title) = exception switch
+ 28         {
+ 29             ApiException known => (known.StatusCode, known.Message),
+ 30             // Порушення унікальності, виявлене самою БД.
+ 31             DbUpdateException
+ 32             {
+ 33                 InnerException: PostgresException
+ 34                 {
+ 35                     SqlState: PostgresErrorCodes.UniqueViolation
+ 36                 }
+ 37             } => (409, "Record with the same unique value already exists."),
+ 38             _ => (500, "Internal server error.")
+ 39         };
+ 40
+ 41         if (status == 500)
+ 42         {
+ 43             logger.LogError(exception, "Unhandled exception");
+ 44         }
+ 45
+ 46         context.Response.StatusCode = status;
+ 47         return await problems.TryWriteAsync(new ProblemDetailsContext
+ 48         {
+ 49             HttpContext = context,
+ 50             ProblemDetails = new ProblemDetails { Status = status, Title = title }
+ 51         });
+ 52     }
+ 53 }
+
+ДОДАТОК Ж
+Відеозапис
+Посилання на відеозапис: https://youtu.be/7ooZ1mHvXtE
+Хронологічний опис відеозапису:
+00:00 – Вступ
+00:20 – Архітектура та база даних
+01:28 – Огляд API
+02:10 – Реєстрація, доступ і ролі
+02:53 – CRUD об’єктів і контурів
+03:46 – Телеметрія від IoT-клієнта
+04:19 – Команди та взаємні блокування
+05:15 – Сервісне обслуговування
+05:54 – Статистика, журнал і перевірка в БД
+07:29 – Автоматизовані тести
+08:10 – Завершення

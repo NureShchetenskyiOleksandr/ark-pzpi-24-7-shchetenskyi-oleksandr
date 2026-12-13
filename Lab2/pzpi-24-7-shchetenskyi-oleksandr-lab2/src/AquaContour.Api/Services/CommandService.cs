@@ -77,7 +77,7 @@ public class CommandService(
             return "Circuit has no controller.";
         }
 
-        // Вимкнення та аварійна зупинка дозволені завжди.
+        //Вимкнення та аварійна зупинка дозволені завжди.
         if (mode is CircuitMode.Off or CircuitMode.EmergencyStop)
         {
             return null;
