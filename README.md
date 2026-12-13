@@ -7,3 +7,5 @@
 Основні рекомендації написання коду для PHP.
 
 Методи рефакторингу коду: Replace Array with Object, Convert Procedural Design to Objects, Replace Error Code with Exception.
+
+Програмна система для управління басейнами та фонтанами.
