@@ -1,0 +1,111 @@
+using AquaContour.Api.Contracts;
+using AquaContour.Api.Data;
+using AquaContour.Api.Domain;
+using AquaContour.Api.Infrastructure;
+using Microsoft.EntityFrameworkCore;
+
+namespace AquaContour.Api.Services;
+
+/// <summary>Черга команд керування та взаємні блокування режимів.</summary>
+public class CommandService(
+    AppDbContext db,
+    CurrentUser currentUser,
+    CircuitService circuits,
+    AuditTrail audit)
+{
+    /// <summary>Час, протягом якого контролер має забрати команду.</summary>
+    private static readonly TimeSpan TimeToLive = TimeSpan.FromMinutes(2);
+
+    /// <summary>
+    /// Створює команду. Відхилена блокуваннями команда також зберігається,
+    /// щоб у журналі лишалася причина відмови.
+    /// </summary>
+    public async Task<CommandResponse> CreateAsync(Guid circuitId, CommandRequest request)
+    {
+        var circuit = await circuits.FindAsync(circuitId);
+        await ExpireOverdueAsync(circuitId);
+        var rejection = await FindRejectionReasonAsync(circuit, request.Mode);
+        var now = DateTimeOffset.UtcNow;
+
+        var command = new Command
+        {
+            Id = Guid.NewGuid(),
+            CircuitId = circuitId,
+            RequestedByUserId = currentUser.Id,
+            Mode = request.Mode,
+            Status = rejection is null ? CommandStatus.Queued : CommandStatus.Rejected,
+            CreatedAt = now,
+            ExpiresAt = now + TimeToLive,
+            CompletedAt = rejection is null ? null : now,
+            FailureReason = rejection
+        };
+        db.Commands.Add(command);
+        audit.Add("Create", nameof(Command), command.Id);
+        await db.SaveChangesAsync();
+        return ToResponse(command);
+    }
+
+    public async Task<List<CommandResponse>> ListAsync(Guid circuitId)
+    {
+        await circuits.FindAsync(circuitId);
+        await ExpireOverdueAsync(circuitId);
+        var items = await db.Commands.AsNoTracking()
+            .Where(command => command.CircuitId == circuitId)
+            .OrderByDescending(command => command.CreatedAt)
+            .Take(100)
+            .ToListAsync();
+        return items.ConvertAll(ToResponse);
+    }
+
+    /// <summary>Позначає прострочені команди, щоб вони не виконалися пізніше.</summary>
+    public async Task ExpireOverdueAsync(Guid circuitId)
+    {
+        var now = DateTimeOffset.UtcNow;
+        await db.Commands
+            .Where(command => command.CircuitId == circuitId
+                && command.Status == CommandStatus.Queued
+                && command.ExpiresAt <= now)
+            .ExecuteUpdateAsync(update => update
+                .SetProperty(command => command.Status, CommandStatus.Expired)
+                .SetProperty(command => command.CompletedAt, now));
+    }
+
+    private async Task<string?> FindRejectionReasonAsync(Circuit circuit, CircuitMode mode)
+    {
+        if (circuit.Controller is null)
+        {
+            return "Circuit has no controller.";
+        }
+
+        // Вимкнення та аварійна зупинка дозволені завжди.
+        if (mode is CircuitMode.Off or CircuitMode.EmergencyStop)
+        {
+            return null;
+        }
+
+        if (circuit.Mode == CircuitMode.EmergencyStop)
+        {
+            return "Emergency stop is active; switch the circuit off first.";
+        }
+
+        var hasActive = await db.Commands.AnyAsync(command =>
+            command.CircuitId == circuit.Id
+            && (command.Status == CommandStatus.Queued
+                || command.Status == CommandStatus.Accepted));
+        if (hasActive)
+        {
+            return "Another command is still being executed.";
+        }
+
+        var level = await db.TelemetryReadings
+            .Where(item => item.ControllerId == circuit.Controller.Id)
+            .OrderByDescending(item => item.RecordedAt)
+            .Select(item => (double?)item.WaterLevelCm)
+            .FirstOrDefaultAsync();
+        return level < circuit.MinWaterLevelCm ? "Water level is too low." : null;
+    }
+
+    public static CommandResponse ToResponse(Command command) => new(
+        command.Id, command.CircuitId, command.Mode, command.Status, command.CreatedAt,
+        command.ExpiresAt, command.CompletedAt, command.FailureReason);
+}
