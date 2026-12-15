@@ -1,0 +1,68 @@
+services:
+  db:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: aquacontour
+      POSTGRES_USER: aquacontour
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "aquacontour"]
+      interval: 3s
+      retries: 20
+
+  api:
+    build: .
+    environment:
+      ConnectionStrings__Default: >-
+        Host=db;Database=aquacontour;Username=aquacontour;Password=${POSTGRES_PASSWORD}
+      Jwt__Secret: ${JWT_SECRET:?set it in .env}
+      System__AdminKey: ${SYSTEM_ADMIN_KEY:?set it in .env}
+      System__BackupDirectory: /backups
+      # Необов'язково: без ключа чернетки складає шаблон.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - backups:/backups:ro
+    ports:
+      - "127.0.0.1:8088:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Щоденна резервна копія БД, зберігаються 7 останніх.
+  backup:
+    image: postgres:15-alpine
+    environment:
+      PGHOST: db
+      PGDATABASE: aquacontour
+      PGUSER: aquacontour
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - backups:/backups
+      - ./scripts:/scripts:ro
+    command: sh -c "while true; do sh /scripts/backup.sh; sleep 86400; done"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Запуск тестів: docker compose run --rm tests
+  tests:
+    image: mcr.microsoft.com/dotnet/sdk:10.0
+    profiles: ["tests"]
+    working_dir: /source
+    volumes:
+      - .:/source:ro
+    environment:
+      TEST_DATABASE: >-
+        Host=db;Database=aquacontour_test;Username=aquacontour;Password=${POSTGRES_PASSWORD}
+    command: >-
+      sh -c "cp -r src tests /tmp/ &&
+      dotnet test /tmp/tests/AquaContour.Tests --logger 'console;verbosity=normal'"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  db-data:
+  backups:
