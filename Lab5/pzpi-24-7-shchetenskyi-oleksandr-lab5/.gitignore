@@ -1,0 +1,7 @@
+.env
+bin/
+obj/
+build/
+.pio/
+aqua_data/
+__pycache__/

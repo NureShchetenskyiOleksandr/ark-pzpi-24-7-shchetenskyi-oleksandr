@@ -1,0 +1,10 @@
+.env
+.git
+server
+web
+scripts
+**/bin
+**/obj
+**/build
+**/.pio
+mobile
